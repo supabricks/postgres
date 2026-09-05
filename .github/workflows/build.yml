@@ -1,34 +1,69 @@
-name: Build Postgres
+name: PG17 source
 
 on:
+  workflow_dispatch:
   push:
-    branches:
-    - REL_17_STABLE_neon
+    branches: ['sb/REL_17_STABLE']
   pull_request:
-    branches:
-    - REL_17_STABLE_neon
+    branches: ['sb/REL_17_STABLE']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pg17-source-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
-  build_postgres:
-    name: Build Postgres
-    runs-on: ubuntu-latest
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: postgres
     steps:
-      - name: Install Postgres Build Dependencies
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          path: postgres
+      - name: Read immutable ledger pin
+        id: ledger
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          revision = json.loads(Path('.github/postgres-ledger.json').read_text())['ledger_commit']
+          assert re.fullmatch('[0-9a-f]{40}', revision)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+              stream.write(f'revision={revision}\n')
+          PY
+      - uses: actions/checkout@v4
+        with:
+          repository: supabricks/postgres
+          ref: ${{ steps.ledger.outputs.revision }}
+          path: ledger
+      - name: Audit new carried commits against pinned rationale
+        run: |
+          python3 -m unittest discover -s .github -p 'test_*.py' -v
+          python3 .github/check-ledger.py ../ledger
+      - name: Install native PostgreSQL build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install build-essential coreutils libreadline-dev zlib1g-dev flex bison libxml2-dev libxslt-dev libssl-dev libxml2-utils xsltproc git
-
-      - name: Checkout postgres repository
-        uses: actions/checkout@v4
-
-      - name: Configure Postgres build
+          sudo apt-get install -y build-essential libreadline-dev zlib1g-dev flex bison libssl-dev libicu-dev libseccomp-dev pkg-config
+      - name: Configure, build and run PostgreSQL regressions
         run: |
-          ./configure --prefix=/usr/local/bin
-
-      - name: Build PostgreSQL
-        run: |
-          make -s -j`nproc`
-
-      - name: Run PostgreSQL Test Suite
-        run: |
-          make -s -j`nproc` check
+          mkdir build
+          cd build
+          ../configure --prefix="$PWD/install" --enable-debug --with-openssl --with-libseccomp
+          make -s -j2
+          make -s -j2 check
+      - name: PostgreSQL regression evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pg17-source-regressions
+          path: |
+            postgres/build/config.log
+            postgres/build/src/test/regress/regression.out
+            postgres/build/src/test/regress/regression.diffs
